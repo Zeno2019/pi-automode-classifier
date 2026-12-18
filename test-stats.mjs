@@ -120,3 +120,61 @@ test("panel switches periods, clicks a model, expands, scrolls, fits narrow scre
   p.handleInput("\x1b");
   assert.ok(closed);
 });
+
+function rpcCommand(store) {
+  const commands = {};
+  extension({ on() {}, registerCommand: (name, command) => commands[name] = command }, {}, store);
+  return async (args, select, extra = {}) => commands["automode-stats"].handler(args, {
+    mode: "rpc", hasUI: true, ui: { select, custom: assert.fail, notify: assert.fail }, ...extra,
+  });
+}
+
+test("RPC: summary, model paging, two-stage fees, change period, refresh and close", async () => {
+  const reads = [];
+  const store = statsStore(path.join(dir, "rpc"), DEFAULTS, () => ({
+    billed: 1234560, requests: 2, limit: 3e9, monthSpent: 1234560, held: 45000000,
+  }));
+  for (let i = 1; i <= 6; i++) {
+    const model = "provider/alpha-" + i;
+    store.record({ by: "llm", outcome: "block", llm: { ms: 200 } }, [{ model, nano: 230 }, { model, nano: 450 }]);
+  }
+  const run = rpcCommand({ read(p) { reads.push(p); return store.read(p); } });
+  const steps = [
+    [/近 7 天.*审批 6.*\$0\.00123456.*预留 \$0\.045/s, /下一页/],
+    [/第 2\/2 页/, /alpha-5/],
+    [/alpha-5.*审批 1.*阻止 1.*收到响应 2.*\$0\.00000068/s, /返回概览/],
+    [/第 2\/2 页/, /上一页/],
+    [/第 1\/2 页/, /切换周期/],
+    [/选择查询周期/, /^本月$/],
+    [/本月.*审批 6/s, /刷新/],
+    [/本月.*审批 7/s, /关闭统计/],
+  ];
+  await run("", async (title, options) => {
+    const [want, select] = steps.shift();
+    assert.match(title, want);
+    assert.doesNotMatch(title, /\x1b/);
+    assert.equal(new Set(options).size, options.length);
+    const choice = options.find(o => select.test(o));
+    assert.ok(choice);
+    if (choice === "刷新") store.record(rule);
+    return choice;
+  });
+  assert.equal(steps.length, 0);
+  assert.deepEqual(reads, ["7d", "month", "month"]);
+});
+
+test("RPC: empty history, unavailable budget, cancel, abort, invalid choices and usage", async () => {
+  const run = rpcCommand(statsStore(path.join(dir, "empty"), DEFAULTS, () => { throw Error("private"); }));
+  let shown = 0;
+  await run("30d", async (title, choices) => {
+    assert.match(title, /近 30 天.*尚无审批记录.*账本不可用/s);
+    assert.doesNotMatch(title, /private/);
+    assert.deepEqual(choices, ["关闭统计", "切换周期", "刷新"]);
+    shown++;
+  });
+  await run("bad", async (title) => { assert.match(title, /today.*month/); shown++; });
+  await run("today", async () => { shown++; return "not offered"; });
+  await run("today", assert.fail, { signal: AbortSignal.abort() });
+  await run("today", async () => ++shown === 4 ? "切换周期" : undefined);
+  assert.equal(shown, 5);
+});

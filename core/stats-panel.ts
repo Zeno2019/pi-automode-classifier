@@ -1,11 +1,9 @@
+import { kinds, money, orderedModels, percent, responseCost } from "./stats-format.ts";
 import { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { periods, type Period, type Summary } from "./stats.ts";
 
-const money = (nano: number) => "$" + (nano / 1e9).toFixed(9).replace(/0{1,7}$/, "");
 const options = Object.keys(periods) as Period[];
-const kinds = { command: "本地", classifier: "分类", llm: "复审" };
-const percent = (n: number, all: number) => all ? (100 * n / all).toFixed(2) + "%" : "—";
 
 export function panel(tui: TUI, theme: Theme, done: () => void, read: (period: Period) => Summary, initial: Period) {
   let period = initial;
@@ -19,8 +17,7 @@ export function panel(tui: TUI, theme: Theme, done: () => void, read: (period: P
   let tabs: { start: number; end: number; period: Period }[] = [];
   const accent = (text: string) => theme.fg("accent", text);
   const dim = (text: string) => theme.fg("dim", text);
-  const order = () => [...s.models.entries()].sort(([, a], [, b]) =>
-    Number(a.kind === "llm") - Number(b.kind === "llm") || b.total - a.total || a.model.localeCompare(b.model));
+  const order = () => orderedModels(s);
   function reload(next: Period) {
     period = next;
     s = read(period);
@@ -66,7 +63,7 @@ export function panel(tui: TUI, theme: Theme, done: () => void, read: (period: P
         line("  放行 " + m.allow + "   阻止 " + m.block + "   转人工 " + m.ask + (m.next ? "   转下一级 " + m.next : ""), i);
         if (m.noUi) line("  无界面处理 " + m.noUi, i);
         if (m.kind === "llm") {
-          const cost = m.priced ? money(m.nano) + (m.priced < m.replies ? "（部分）" : "") : "未提供";
+          const cost = responseCost(m);
           line("  收到响应 " + m.replies + "   费用 " + cost, i);
         }
         line(dim("  异常 " + m.errors + "   平均耗时 " + (m.total ? Math.round(m.ms / m.total) + " ms" : "—")), i);

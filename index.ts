@@ -219,8 +219,17 @@ export default function (
       .map(([value, label]) => ({ value, label: value + " · " + label })),
     handler: async (args, ctx) => {
       const period = args.trim() || "7d";
-      if (!Object.hasOwn(periods, period)) return ctx.ui.notify("/automode-stats today | 7d | month | 30d", "warning");
       if (!ctx.hasUI) return ctx.ui.notify("审批统计面板需要交互式 Pi", "warning");
+      if (!Object.hasOwn(periods, period)) {
+        const usage = "/automode-stats today | 7d | month | 30d";
+        if (ctx.mode === "rpc") await ctx.ui.select(usage, ["关闭统计"], { signal: ctx.signal });
+        else ctx.ui.notify(usage, "warning");
+        return;
+      }
+      if (ctx.mode === "rpc") {
+        const { rpcStats } = await import("./core/stats-rpc.ts");
+        return rpcStats(ctx, stats.read, period as Period);
+      }
       const { panel } = await import("./core/stats-panel.ts");
       await ctx.ui.custom<void>((tui, theme, _keys, done) => panel(tui, theme, done, stats.read, period as Period),
         { overlay: true, overlayOptions: { width: 74, margin: 1 } });

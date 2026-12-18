@@ -121,6 +121,12 @@ Arguments: `today`, `7d`, `month` (month to date), `30d`. Use ←/→ for the pe
 ↑/↓ and Enter for model details, PgUp/PgDn to scroll, R to refresh and Esc to close.
 Fullscreen Pi also supports clicking periods and model rows and using the wheel.
 
+In RPC clients (including Paseo and Orca), use the same command. An interactive
+question shows the summary. Pick a model for details, switch periods, refresh or
+close. Four models fit on each page. The client must support Pi's `select` request
+and return the chosen label or cancel. Closing the question ends the command.
+Statistics use the same local store in both modes and are not sent to an LLM.
+
 One completed guard decision counts once, even if multiple models ran. Automatic
 handling means no manual prompt. The totals exclude tools the guard did not evaluate,
 including independent sandbox decisions. Each scorer records its next step. A chat
