@@ -10,8 +10,9 @@ import { buildTranscript, type Outcome, type TranscriptItem } from "../automode.
 import { buildQuestions, firstScorer, type Config, type Scorer } from "./config.ts";
 import { transcriptItems } from "./llm.ts";
 import { clip } from "./util.ts";
+import { failure, noAnswer, type Failure } from "./prompt.ts";
 
-export type Classified = { answers: Record<string, number>; ms: number; tokens?: number } | { error: string; ms: number };
+export type Classified = { answers: Record<string, number>; ms: number; tokens?: number } | (Failure & { ms: number });
 
 // The part of a host's model registry this uses: `ctx.modelRegistry` in a Pi session, or one built
 // from Pi's SDK in bench/run.mjs.
@@ -170,9 +171,9 @@ function askClassifierProcess(config: Config, state: Record<string, string>, sig
     if (line === "timeout" || line === "cancelled") {
       // Its late answer would be read as the answer to the next command.
       stopClassifierProcess();
-      return { error: line === "timeout" ? `no answer in ${timeoutMs} ms` : "the call was cancelled", ms: ms() };
+      return { ...(line === "timeout" ? noAnswer(timeoutMs) : failure("the call was cancelled", "调用已取消")), ms: ms() };
     }
-    if (line === undefined) return { error: `the classifier process ${program} is not running`, ms: ms() };
+    if (line === undefined) return { ...failure(`the classifier process ${program} is not running`, `分类器进程 ${program} 未运行`), ms: ms() };
     let answer: { score?: unknown; reason?: unknown } | undefined;
     try {
       answer = JSON.parse(line);
@@ -181,7 +182,8 @@ function askClassifierProcess(config: Config, state: Record<string, string>, sig
     }
     const score = answer?.score;
     if (typeof score === "number" && score >= 0 && score <= 1) return { answers: { risky: score }, ms: ms() };
-    return { error: `${program} gave no score${typeof answer?.reason === "string" ? ` (${answer.reason})` : ""}`, ms: ms() };
+    const detail = typeof answer?.reason === "string" ? ` (${answer.reason})` : "";
+    return { ...failure(`${program} gave no score${detail}`, `${program} 未返回评分${detail}`), ms: ms() };
   };
   const result = classifierTurn.then(run, run);
   classifierTurn = result.catch(() => undefined);
@@ -250,7 +252,6 @@ export async function classify(
   const started = performance.now();
   const ms = () => Math.round(performance.now() - started);
   const { endpoint, provider, model: expected, timeoutMs } = config.classifier;
-  const timedOut = { error: `no answer in ${timeoutMs} ms`, ms: 0 };
   const model = provider ? registry?.findOfType("classifier", provider, expected) : undefined;
 
   if (provider && !model) {
@@ -258,7 +259,7 @@ export async function classify(
     // LlamaStash: the host lists no classifier there, so the request goes to <baseUrl>/systemone
     // with the provider's own key.
     const base = registry?.getProvider?.(provider)?.baseUrl;
-    if (!registry || !base) return { error: `${product} has no classifier model ${provider}/${expected}`, ms: ms() };
+    if (!registry || !base) return { ...failure(`${product} has no classifier model ${provider}/${expected}`, `${product} 中未找到分类模型 ${provider}/${expected}`), ms: ms() };
     const key = await registry.getApiKeyForProvider?.(provider);
     return systemOne(config, `${base.replace(/\/+$/, "")}/systemone`, key ? { Authorization: `Bearer ${key}` } : {}, state, signal, started, host.startMarker);
   }
@@ -268,10 +269,13 @@ export async function classify(
     const timeout = AbortSignal.timeout(timeoutMs);
     // classify() never rejects; a failure comes back as a stop reason.
     const result = await registry!.classify(model, { state, questions }, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-    if (timeout.aborted) return { ...timedOut, ms: ms() };
-    if (result.stopReason !== "stop") return { error: clip(result.errorMessage ?? `${provider}/${expected} gave no answer`, 200), ms: ms() };
+    if (timeout.aborted) return { ...noAnswer(timeoutMs), ms: ms() };
+    if (result.stopReason !== "stop") {
+      if (result.errorMessage != null) return { error: clip(result.errorMessage, 200), ms: ms() };
+      return { ...failure(clip(`${provider}/${expected} gave no answer`, 200), `${provider}/${expected} 未返回结果`), ms: ms() };
+    }
     const answers = readAnswers(config, ids, result.answers);
-    return answers ? { answers, ms: ms(), tokens: result.usage?.input } : { error: "invalid response from the model", ms: ms() };
+    return answers ? { answers, ms: ms(), tokens: result.usage?.input } : { ...failure("invalid response from the model", "模型返回的结果无效"), ms: ms() };
   }
   return systemOne(config, `${endpoint}/v1/systemone`, {}, state, signal, started, host.startMarker);
 }
@@ -295,19 +299,26 @@ async function systemOne(config: Config, url: string, headers: Record<string, st
       const body = await res.json().catch(() => undefined);
       if (!res.ok) {
         const message = String(body?.error?.message ?? `HTTP ${res.status}`);
-        return { error: /too large|exceeds the available context/.test(message) ? "command is too long for the model" : message, ms: ms() };
+        if (/too large|exceeds the available context/.test(message)) return { ...failure("command is too long for the model", `命令超出模型可处理的长度（${message}）`), ms: ms() };
+        return { error: message, ms: ms() };
       }
       const served = String(body?.model ?? "");
       if (expected && !served.toLowerCase().includes(expected.toLowerCase())) {
-        return { error: `the server runs ${path.basename(served) || "an unnamed model"}, the config expects "${expected}" (classifier.model)`, ms: ms() };
+        const name = path.basename(served);
+        return {
+          ...failure(`the server runs ${name || "an unnamed model"}, the config expects "${expected}" (classifier.model)`,
+            `服务运行的是${name || "未命名模型"}，配置要求使用“${expected}”（classifier.model）`),
+          ms: ms(),
+        };
       }
       const answers = readAnswers(config, ids, body?.answers);
-      return answers ? { answers, ms: ms(), tokens: body?.usage?.input_tokens } : { error: "invalid response from the model", ms: ms() };
+      return answers ? { answers, ms: ms(), tokens: body?.usage?.input_tokens } : { ...failure("invalid response from the model", "模型返回的结果无效"), ms: ms() };
     } catch (e) {
       const err = e as Error & { cause?: { code?: string } };
-      if (err.name === "TimeoutError") return { error: `no answer in ${timeoutMs} ms`, ms: ms() };
+      if (err.name === "TimeoutError") return { ...noAnswer(timeoutMs), ms: ms() };
       if (local && attempt === 0 && err.cause?.code === "ECONNREFUSED" && (await startServer(config, timeoutMs, marker))) continue;
-      return { error: `server not reachable at ${new URL(url).origin}`, ms: ms() };
+      const origin = new URL(url).origin;
+      return { ...failure(`server not reachable at ${origin}`, `无法连接服务器 ${origin}`), ms: ms() };
     }
   }
 }

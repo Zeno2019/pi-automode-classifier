@@ -13,7 +13,8 @@ import { bashVerdict, commitWrites, compileRules, fileVerdict, filesVerdict, isR
 import { denyMessage, type Outcome, type TranscriptItem } from "../automode.ts";
 import { classify, classifierContext, classifierName, type Registry } from "./classifier.ts";
 import { decideWithLlm, llmName, type ChatRegistry } from "./llm.ts";
-import { flagged, type Config } from "./config.ts";
+import { flaggedReason, type Config } from "./config.ts";
+import { approvalPrompt, explain, selectedAction, text } from "./prompt.ts";
 import { afterTimeout, clip } from "./util.ts";
 
 const HOME = os.homedir();
@@ -245,16 +246,19 @@ export function createGuard(config: Config, host: GuardHost, initial?: GuardStat
           const items = config.classifier.contextChars ? session.transcript({ tool: request.tool, input }, decided) : [];
           const state = classifierContext(config, { tool: request.tool, cwd: request.cwd, command: subject }, items);
           const result = await classify(config, state, request.signal, session.registry, stage, { product: host.product, startMarker: host.startMarker });
-          steps.push({ decider: stage, model: classifierName(config, stage), ...result });
+          // Only the canonical diagnostic goes to the log.
+          const logged = "error" in result ? { error: result.error, ms: result.ms } : result;
+          steps.push({ decider: stage, model: classifierName(config, stage), ...logged });
           entry.steps = steps;
-          const risk = "answers" in result ? flagged(config, result.answers, stage) : undefined;
+          const risk = "answers" in result ? flaggedReason(config, result.answers, stage) : undefined;
           if (risk) {
-            verdict = { ...verdict, action: "ask", reason: risk };
+            verdict = { ...verdict, action: "ask", ...explain(risk) };
             break;
           }
           if (!last && ("error" in result || result.answers.risky >= config[stage].allowBelow)) continue;
           if ("error" in result) {
-            verdict = { ...verdict, action: "ask", reason: `model gave no answer: ${result.error}` };
+            const why = text(`model gave no answer: ${result.error}`, `分类器未给出评分，需人工确认：${result.promptError?.["zh-CN"] ?? result.error}`);
+            verdict = { ...verdict, action: "ask", ...explain(why) };
             break;
           }
           counts.model++;
@@ -280,7 +284,8 @@ export function createGuard(config: Config, host: GuardHost, initial?: GuardStat
           // Claude Code's iron gate: with no answer the call is held back, not waved through. Without
           // a UI an ask would fall to `withoutUi`, and a non-answer is easier to cause than an allow.
           if (llm.onNoAnswer === "ask" && session.hasUI) {
-            verdict = { ...verdict, action: "ask", reason: `the decider gave no answer (${decision.error})` };
+            const why = text(`the decider gave no answer (${decision.error})`, `审核模型未给出结论，需人工确认（${decision.promptError?.["zh-CN"] ?? decision.error}）`);
+            verdict = { ...verdict, action: "ask", ...explain(why) };
           } else {
             counts.blocked++;
             held(decision.unparsed ? "automode-parsing-error" : "automode-unavailable");
@@ -307,7 +312,9 @@ export function createGuard(config: Config, host: GuardHost, initial?: GuardStat
             return { action: "block", by: "llm", reason: denyMessage(decision.reason) };
           }
           const why = exhausted ? `${decision.reason} (${denials.consecutive} denials in a row, ${denials.total} this session)` : decision.reason;
-          verdict = { ...verdict, action: "ask", reason: why };
+          const detail = decision.promptReason?.["zh-CN"] ?? decision.reason;
+          const summary = exhausted ? `${detail}（已连续拒绝 ${denials.consecutive} 次，本会话共拒绝 ${denials.total} 次）` : detail;
+          verdict = { ...verdict, action: "ask", ...explain(text(why, `审核模型建议拒绝：${summary}`)) };
         } else {
           denials.consecutive = 0;
           counts.model++;
@@ -355,21 +362,17 @@ export function createGuard(config: Config, host: GuardHost, initial?: GuardStat
       }
 
       counts.asked++;
-      // While the config file is ignored every prompt says so, since the defaults decide differently.
-      const title = `Auto mode: allow ${request.tool}?\n${verdict.reason}\n\n${clip(subject, 1200)}${guard.notice ? `\n\n${guard.notice}` : ""}`;
-      // The same choices whatever asked: this call once, this exact call for the session, Block,
-      // and then the wider one, for a command's pattern or a folder outside the working directory.
-      // The wider choice can also be saved to the config file, except a pattern that came from an
-      // ask: that one is the ask itself, so it is offered for the session only.
       const dir = verdict.dir?.replace(HOME, "~");
-      const covers = dir ? `changes in ${dir}` : verdict.pattern ? `"${verdict.pattern}"` : undefined;
-      const wider = covers ? `Allow ${covers} for this session` : undefined;
-      const always = covers && !verdict.fromAsk ? `Always allow ${covers}` : undefined;
-      const choices = ["Allow once", "Allow for this session", "Block", ...(wider ? [wider] : []), ...(always ? [always] : [])];
-      const asked = prompts.then(() => session.ask!({ title, choices, timeoutMs: config.promptTimeoutMs, signal: request.signal }));
-      prompts = asked.catch(() => undefined);
+      const { title, options } = approvalPrompt(config.promptLanguage, request.tool, subject, { ...verdict, dir }, guard.notice);
+      const choices = options.map(({ label }) => label);
+      // A failed selector must not let a call through or break the queue.
+      const asked = prompts.then(() => session.ask!({ title, choices, timeoutMs: config.promptTimeoutMs, signal: request.signal })).catch((error) => {
+        session.notify?.(`Auto mode: ${String(error)}`, "warning");
+        return undefined;
+      });
+      prompts = asked;
       const answer = await asked;
-      if (answer.timedOut) {
+      if (answer?.timedOut) {
         counts.blocked++;
         // To the decider this reads as a call nobody approved, which is how it should be treated.
         held("rejected-by-user");
@@ -377,13 +380,11 @@ export function createGuard(config: Config, host: GuardHost, initial?: GuardStat
         session.notify?.(`Auto mode blocked ${request.tool}: no answer in ${afterTimeout(config.promptTimeoutMs)}`, "warning");
         return { action: "block", by: "timeout", reason: `The confirm prompt got no answer in ${afterTimeout(config.promptTimeoutMs)}, so it was treated as a block. Do not retry it or work around it. Tell the user and ask how to proceed.` };
       }
-      const choice = answer.choice;
-      // A dismissed prompt leaves no choice, which is neither of the two wider ones even when
-      // nothing wider could be offered, so the absent choice is ruled out first.
-      const took = choice !== undefined && (choice === wider || choice === always);
+      const choice = request.signal?.aborted ? undefined : selectedAction(options, answer?.choice);
+      const took = choice === "wider" || choice === "always";
       if (took) {
         if (verdict.dir) allowedPaths.push(verdict.dir);
-        else if (choice === always) {
+        else if (choice === "always") {
           allowPatterns.push(verdict.pattern!);
           rules = compile();
         } else {
@@ -391,13 +392,13 @@ export function createGuard(config: Config, host: GuardHost, initial?: GuardStat
           pickedRules = compileRules({ allow: picked }).allow;
         }
       }
-      if (choice !== undefined && choice === always) {
+      if (choice === "always") {
         const error = session.persist?.(verdict.dir ? { dir } : { pattern: verdict.pattern! });
         if (error) session.notify?.(error, "warning");
       }
       // The exact command text only, which is all there is when nothing wider could be offered.
-      if (choice === "Allow for this session") sessionAllowed.add(key);
-      if (choice === "Allow once" || choice === "Allow for this session" || took) {
+      if (choice === "session") sessionAllowed.add(key);
+      if (choice === "once" || choice === "session" || took) {
         finish("allow", "user");
         return { action: "allow", by: "user" };
       }

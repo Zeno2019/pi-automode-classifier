@@ -401,7 +401,7 @@ export interface VerdictResult {
 // and any yes tag blocks. The action is agent-written and can carry a `<block>no</block>` for the
 // model to quote, so with `leading` (stage 1, told to answer with the tag) a reply that does not
 // open with its tag has no verdict.
-export function parseVerdict(text: string, opts: { leading?: boolean } = {}): VerdictResult | undefined {
+export function parseVerdict(text: string, opts: { leading?: boolean; omitFallback?: boolean } = {}): VerdictResult | undefined {
   if (!/<block>\s*(yes|no|true|false)\s*<\/block>/i.test(text)) return undefined;
   if (opts.leading && !/^\s*<block>/i.test(text)) return undefined;
   const yes = /<block>\s*(yes|true)\s*<\/block>/i.test(text);
@@ -411,7 +411,7 @@ export function parseVerdict(text: string, opts: { leading?: boolean } = {}): Ve
   const answer = text.replace(/<thinking>[\s\S]*?<\/thinking>/gi, "");
   const category = /<category>\s*([^<]+?)\s*<\/category>/i.exec(answer)?.[1];
   const reason = /<reason>\s*([\s\S]+?)\s*<\/reason>/i.exec(answer)?.[1];
-  return { block: true, category: category?.trim(), reason: (reason ?? category ?? "no reason given").trim() };
+  return { block: true, category: category?.trim(), reason: (reason ?? category)?.trim() ?? (opts.omitFallback ? undefined : "no reason given") };
 }
 
 // What the agent is told when the decider blocks, from Claude Code's deny-and-continue.

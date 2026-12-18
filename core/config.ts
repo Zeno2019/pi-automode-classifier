@@ -6,6 +6,7 @@
 import fs from "node:fs";
 import { compileRules, type Action } from "../rules.ts";
 import { DEFAULT_LLM, type LlmConfig } from "../automode.ts";
+import { text, type Message, type PromptLanguage } from "./prompt.ts";
 
 // An extra yes/no question for the model. `yes` and `no` describe the two answers.
 export interface Question {
@@ -76,6 +77,8 @@ export interface Config {
   // A confirm prompt nobody answers counts as a Block after this long, so an unattended session
   // does not stop there forever. 0 waits forever.
   promptTimeoutMs: number;
+  // Language of Pi's confirm prompt only.
+  promptLanguage: PromptLanguage;
   withoutUi: {
     // What happens to a call that needs a prompt when there is no UI to show it.
     onAsk: "block" | "allow";
@@ -108,6 +111,7 @@ export const DEFAULTS: Config = {
   guardedPaths: [],
   credentialPaths: [],
   promptTimeoutMs: 60_000,
+  promptLanguage: "en",
   withoutUi: { onAsk: "block", rules: { allow: [], deny: [] } },
   decider: ["llm"],
   // Of the question designs compared on bench/suites/bench-cases.jsonl, one yes/no question with both answers
@@ -172,6 +176,7 @@ const SCHEMA: Schema = {
   guardedPaths: isStrings,
   credentialPaths: isCredentialPaths,
   promptTimeoutMs: isTimeoutOrOff,
+  promptLanguage: oneOf("en", "zh-CN"),
   withoutUi: { onAsk: oneOf("block", "allow"), rules: { allow: isStrings, deny: isStrings } },
   decider: (v) => isStrings(v) && (v as string[]).every((d) => ["llm", "classifier", "command"].includes(d)) && new Set(v as string[]).size === (v as string[]).length,
   classifier: {
@@ -328,13 +333,23 @@ export const firstScorer = (config: Config): Scorer => (config.decider.find((d) 
 
 // The first question answered at or above its threshold, the main question first.
 export function flagged(config: Config, answers: Record<string, number>, stage = firstScorer(config)): string | undefined {
+  return flaggedReason(config, answers, stage)?.en;
+}
+
+export function flaggedReason(config: Config, answers: Record<string, number>, stage: Scorer): Message | undefined {
   const viaProcess = stage === "command";
   const askAbove = config[stage].askAbove;
-  if (answers.risky >= askAbove) return `model risk ${answers.risky.toFixed(2)} (asks at ${askAbove} and above)`;
+  if (answers.risky >= askAbove) {
+    const score = answers.risky.toFixed(2);
+    return text(`model risk ${score} (asks at ${askAbove} and above)`, `模型风险评分 ${score}（达到 ${askAbove} 时需人工确认）`);
+  }
   if (viaProcess) return undefined;
   for (const [id, q] of Object.entries(config.classifier.extraQuestions)) {
     const threshold = (typeof q === "string" ? undefined : q.askAbove) ?? askAbove;
-    if (answers[id] >= threshold) return `model says yes to "${id}": ${answers[id].toFixed(2)} (asks at ${threshold} and above)`;
+    if (answers[id] >= threshold) {
+      const score = answers[id].toFixed(2);
+      return text(`model says yes to "${id}": ${score} (asks at ${threshold} and above)`, `模型对“${id}”的肯定评分为 ${score}（达到 ${threshold} 时需人工确认）`);
+    }
   }
   return undefined;
 }

@@ -29,6 +29,8 @@
   // A confirm prompt nobody answers is treated as a Block after this long, so an unattended
   // session does not stop there forever. 0 waits forever.
   "promptTimeoutMs": 60000,
+  // Pi confirm prompts only. Use "zh-CN" for Simplified Chinese.
+  "promptLanguage": "en",
 
   // When there is no UI to show a prompt (print mode, most subagents).
   "withoutUi": {

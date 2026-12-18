@@ -116,6 +116,8 @@ A prompt nobody answers is treated as a `Block` after `promptTimeoutMs`, 60 seco
 
 ### The prompt
 
+For Simplified Chinese, set `"promptLanguage": "zh-CN"` in Pi's `~/.pi/agent/extensions/pi-automode-classifier/config.json`. Omit it or use `"en"` for English. This only changes Pi's confirmation dialog. Commands, paths, patterns, model replies and provider diagnostics keep their original text.
+
 Every prompt has `Allow once`, `Allow for this session` (that exact command text) and `Block`, and the same choices whether the ask came from your rules, a classifier score or the chat model. Most prompts add two more below `Block`, so the next similar call doesn't ask again:
 
 - **A command**, as a pattern: `Allow "git push *" for this session` and `Always allow "git push *"`. The pattern is the command with its subcommand (`gh pr edit *` for `gh`, `git config --global *` for `git config`). It covers every argument, so `git push *` also allows `git push --force`. It never covers root, a credential read or downloaded code: those still ask, even when the command matches.

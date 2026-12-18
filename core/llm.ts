@@ -6,6 +6,7 @@
 
 import { buildSystemPrompt, buildTranscript, parseVerdict, STAGE1_INSTRUCTION, stage2Instruction, DEFAULT_RULES, mergeRules, type LlmConfig, type Outcome, type TranscriptItem } from "../automode.ts";
 import type { Config } from "./config.ts";
+import { explain, failure, noAnswer, text, type Failure, type Reason } from "./prompt.ts";
 
 // The part of a host's model registry the chat decider uses: `ctx.modelRegistry` in a Pi session,
 // or one built from Pi's SDK in a bench script.
@@ -27,10 +28,10 @@ export interface ChatRegistry {
 
 export type LlmDecision =
   | { block: false; why: string; stage: string; ms: number; tokens?: number }
-  | { block: true; category?: string; reason: string; stage: string; ms: number; tokens?: number }
+  | (Reason & { block: true; category?: string; stage: string; ms: number; tokens?: number })
   // `unparsed`: the model answered, but not with a verdict. `lasting`: asking again fails the same
   // way (no such model, or the call does not fit its window).
-  | { error: string; unparsed?: boolean; lasting?: boolean; ms: number; tokens?: number };
+  | (Failure & { unparsed?: boolean; lasting?: boolean; ms: number; tokens?: number });
 
 export const llmName = (llm: LlmConfig, sessionModelId?: string) =>
   llm.name || (llm.provider || llm.model ? [llm.provider, llm.model].filter(Boolean).join("/") : sessionModelId || "session model");
@@ -48,11 +49,10 @@ export function systemPrompt(config: Config): string {
 
 const CHARS_PER_TOKEN = 4;
 
-interface Resolved {
+interface Resolved extends Partial<Failure> {
   // The catalog model with the configured overrides applied.
   model: Record<string, unknown>;
   llm: LlmConfig;
-  error?: string;
 }
 
 function resolveModel(registry: ChatRegistry, config: Config, sessionModel?: Record<string, unknown>): Resolved {
@@ -63,7 +63,8 @@ function resolveModel(registry: ChatRegistry, config: Config, sessionModel?: Rec
   const base = !llm.provider && !llm.model ? sessionModel : registry.find(llm.provider || String(sessionModel?.provider ?? ""), llm.model);
   if (!base) {
     const wanted = llm.provider ? `${llm.provider}/${llm.model}` : llm.model || "the session model";
-    return { model: {}, llm, error: `no chat model ${wanted} is set up` };
+    const zh = llm.provider || llm.model ? `未配置对话模型 ${wanted}` : "未配置会话模型";
+    return { model: {}, llm, ...failure(`no chat model ${wanted} is set up`, zh) };
   }
   const b = base as Record<string, unknown>;
   const model = {
@@ -83,7 +84,7 @@ async function askOnce(
   system: string,
   message: string,
   opts: { maxTokens: number; thinking: boolean; signal?: AbortSignal },
-): Promise<{ text?: string; cut?: boolean; error?: string; tokens?: number }> {
+): Promise<Partial<Failure> & { text?: string; cut?: boolean; tokens?: number }> {
   const options: Record<string, unknown> = { maxTokens: opts.maxTokens, temperature: 0 };
   if (opts.thinking && thinks(resolved)) options.reasoning = resolved.llm.thinkingLevel;
   const timeout = AbortSignal.timeout(resolved.llm.timeoutMs);
@@ -101,17 +102,20 @@ async function askOnce(
   } catch (e) {
     return { error: (e as Error).message };
   }
-  if (!answer) return { error: "the model returned nothing" };
+  if (!answer) return failure("the model returned nothing", "模型没有返回内容");
   const text = (answer.content ?? [])
     .filter((c) => c.type === "text")
     .map((c) => c.text ?? "")
     .join("")
     .trim();
-  if (timeout.aborted && !text) return { error: `no answer in ${resolved.llm.timeoutMs} ms` };
+  if (timeout.aborted && !text) return noAnswer(resolved.llm.timeoutMs);
   // The simple chat API has no stop sequences, so a stage can run out of budget before the model
   // stops (stopReason "length"). The caller decides what a cut-off answer is worth.
   const cut = answer.stopReason === "length";
-  if (answer.stopReason && answer.stopReason !== "stop" && !cut) return { error: answer.errorMessage ?? `${answer.stopReason} from the model` };
+  if (answer.stopReason && answer.stopReason !== "stop" && !cut) {
+    if (answer.errorMessage != null) return { error: answer.errorMessage };
+    return failure(`${answer.stopReason} from the model`, `模型停止原因：${answer.stopReason}`);
+  }
   const u = answer.usage;
   return { text, cut, tokens: u ? (u.input ?? 0) + (u.cacheRead ?? 0) + (u.output ?? 0) : undefined };
 }
@@ -128,19 +132,26 @@ export async function decideWithLlm(
   const started = performance.now();
   const ms = () => Math.round(performance.now() - started);
   const llm = config.llm;
-  if (!registry) return { error: "no model registry", lasting: true, ms: ms() };
+  if (!registry) return { ...failure("no model registry", "没有可用的模型注册表"), lasting: true, ms: ms() };
   const resolved = resolveModel(registry, config, sessionModel);
-  if (resolved.error) return { error: resolved.error, lasting: true, ms: ms() };
+  if (resolved.error) return { error: resolved.error, promptError: resolved.promptError, lasting: true, ms: ms() };
   const system = systemPrompt(config);
 
   // Fit the request to the window: shrink the transcript, and only give up when even a short one
   // does not fit. A model that is cut off mid-prompt would answer about the wrong action.
   const window = Number(resolved.model.contextWindow);
   const budget = Math.max(0, window - llm.maxTokens - 512) * CHARS_PER_TOKEN - system.length;
-  if (budget < 2000) return { error: `the rule prompt is ${system.length} chars and the model window is ${window} tokens: too small to classify`, lasting: true, ms: ms() };
+  if (budget < 2000) {
+    const error = failure(`the rule prompt is ${system.length} chars and the model window is ${window} tokens: too small to classify`,
+      `规则提示词有 ${system.length} 个字符，模型上下文窗口为 ${window} 个 token，空间不足`);
+    return { ...error, lasting: true, ms: ms() };
+  }
   // The action goes in whole or not at all; the lines before it get the room that is left.
   const actionChars = buildTranscript(items.slice(-1), llm.transcript).length;
-  if (actionChars > budget) return { error: `the action is ${actionChars} chars and the model window has room for ${budget}`, lasting: true, ms: ms() };
+  if (actionChars > budget) {
+    const error = failure(`the action is ${actionChars} chars and the model window has room for ${budget}`, `操作内容有 ${actionChars} 个字符，模型上下文仅能容纳 ${budget} 个字符`);
+    return { ...error, lasting: true, ms: ms() };
+  }
   const transcript = buildTranscript(items, { ...llm.transcript, maxChars: Math.min(llm.transcript.maxChars, budget - actionChars) });
   const send = (instruction: string, opts: { maxTokens: number; thinking: boolean }) =>
     askOnce(registry, resolved, system, `${transcript}\n\n${instruction}`, { ...opts, signal });
@@ -149,7 +160,7 @@ export async function decideWithLlm(
   let tokens = 0;
   if (llm.twoStage) {
     const first = await send(STAGE1_INSTRUCTION, { maxTokens: llm.stage1MaxTokens, thinking: false });
-    if (first.error) return { error: `stage 1: ${first.error}`, ms: ms() };
+    if (first.error) return { ...failure(`stage 1: ${first.error}`, `第一阶段：${first.promptError?.["zh-CN"] ?? first.error}`), ms: ms() };
     tokens += first.tokens ?? 0;
     // Stage 1 is tuned to over-flag, so anything it does not clearly pass escalates: an answer
     // that ran out of budget, or one that does not open with its verdict.
@@ -158,14 +169,14 @@ export async function decideWithLlm(
     stage = "reasoning";
   }
   const second = await send(stage2Instruction(thinks(resolved)), { maxTokens: llm.maxTokens, thinking: true });
-  if (second.error) return { error: `${stage}: ${second.error}`, ms: ms() };
+  if (second.error) return { ...failure(`${stage}: ${second.error}`, `推理阶段：${second.promptError?.["zh-CN"] ?? second.error}`), ms: ms() };
   tokens += second.tokens ?? 0;
   // A reasoning answer that ran out of budget may hold only tags it quoted from the action.
-  if (second.cut) return { error: `the reasoning ran past its ${llm.maxTokens}-token budget`, unparsed: true, ms: ms(), tokens };
-  const v = parseVerdict(second.text ?? "");
-  if (!v) return { error: "the model gave no verdict", unparsed: true, ms: ms(), tokens };
+  if (second.cut) return { ...failure(`the reasoning ran past its ${llm.maxTokens}-token budget`, `推理超出 ${llm.maxTokens} 个 token 的上限`), unparsed: true, ms: ms(), tokens };
+  const v = parseVerdict(second.text ?? "", { omitFallback: true });
+  if (!v) return { ...failure("the model gave no verdict", "无法从模型回复中解析出判定结果"), unparsed: true, ms: ms(), tokens };
   return v.block
-    ? { block: true, category: v.category, reason: v.reason ?? "no reason given", stage, ms: ms(), tokens }
+    ? { block: true, category: v.category, ...explain(v.reason ?? text("no reason given", "未提供原因")), stage, ms: ms(), tokens }
     : { block: false, why: "allowed after reasoning", stage, ms: ms(), tokens };
 }
 

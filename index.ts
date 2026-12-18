@@ -137,18 +137,23 @@ export default function (pi: ExtensionAPI, overrides: Partial<ReturnType<typeof 
       // promptTimeoutMs counts as a Block. Pi's own `timeout` draws the countdown and dismisses the
       // dialog; this timer is what tells a timeout from a dismiss, since both leave no answer.
       ask: async ({ title, choices, timeoutMs, signal }) => {
+        if (signal?.aborted) return {};
         if (!timeoutMs) return { choice: await ctx.ui.select(title, choices, { signal }) };
         const controller = new AbortController();
-        signal?.addEventListener("abort", () => controller.abort(), { once: true });
+        const abort = () => controller.abort();
+        signal?.addEventListener("abort", abort, { once: true });
         let timedOut = false;
         const timer = setTimeout(() => {
           timedOut = true;
           controller.abort();
         }, timeoutMs);
-        return ctx.ui
-          .select(title, choices, { signal: controller.signal, timeout: timeoutMs })
-          .then((choice) => ({ choice, timedOut }))
-          .finally(() => clearTimeout(timer));
+        try {
+          const choice = await ctx.ui.select(title, choices, { signal: controller.signal, timeout: timeoutMs });
+          return { choice, timedOut };
+        } finally {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", abort);
+        }
       },
     };
   };

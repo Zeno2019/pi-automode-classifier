@@ -258,6 +258,9 @@ check("x", { action: merged.classifier.askAbove === 0.3 && merged.rules.deny.len
   const keys = (o) => (o && typeof o === "object" && !Array.isArray(o) ? Object.keys(o).sort().map((k) => [k, keys(o[k])]) : 0);
   check("x", { action: JSON.stringify(keys(JSON.parse(example))) === JSON.stringify(keys(DEFAULTS)) && JSON.stringify(loaded) === JSON.stringify(DEFAULTS) ? "x" : "differs" }, "config: config.example.jsonc has every key, at its default");
 }
+loads("Pi prompt in English", { promptLanguage: "en" });
+loads("Pi prompt in Simplified Chinese", { promptLanguage: "zh-CN" });
+loads("unsupported prompt language", { promptLanguage: "zh" }, true);
 loads("unknown key", { extraAsk: ["x"] }, true);
 loads("credentialPaths with a key that is not text", { credentialPaths: ["~/vaults", 7] }, true);
 loads("credentialPaths with an empty entry", { credentialPaths: [""] }, true);
@@ -1393,6 +1396,61 @@ bash("ask", "llamastash integrations");
 check("x", { action: bashVerdict("llamastash api-key", scope()).critical ? "x" : "not critical" }, "llamastash api-key is a critical ask, like a credential read");
 bash("allow", "systemctl --user show-environment");
 bash("ask", "systemctl --user import-environment QT_QPA_PLATFORMTHEME");
+
+// Pi's prompt is localized independently of the decision, the log and the agent's reply.
+{
+  const { selectedAction } = await import("./core/prompt.ts");
+  const verify = (ok, label) => check("x", { action: ok ? "x" : "failed" }, `prompt language: ${label}`);
+  const zh = { promptLanguage: "zh-CN", log: false };
+  const prompt = llmHandler({}, [], { ...zh, decider: [] });
+  const cmd = 'mytool sync "Allow once, Block, 模型风险评分"';
+  const pick = (choice) => ({ ui: { notify: () => {}, select: async (title, choices) => (titles.push(title), offered.push(choices), choice) } });
+  const en = llmHandler({}, [], { log: false, decider: [] });
+  await en.call(cmd, pick("Block"));
+  verify(titles.at(-1) === `Auto mode: allow bash?\nunknown command mytool\n\n${cmd}`, "the default title is unchanged");
+  const block = await prompt.call(cmd, pick("拒绝"));
+  verify(block?.block && block.reason.includes("unknown command mytool") && titles.at(-1) === `自动模式：是否允许 bash？\n未知命令：mytool\n\n${cmd}`, "only the heading and built-in reason change");
+  lastOffer(["仅允许这一次", "本会话允许此操作", "拒绝", "本会话允许匹配“mytool sync *”的命令", "始终允许匹配“mytool sync *”的命令"], "Chinese order and scopes");
+  verify(!(await prompt.call(cmd, pick("仅允许这一次"))) && (await prompt.call(cmd, pick(undefined)))?.block, "once is not remembered and Escape blocks");
+  verify((await prompt.call(cmd, pick("Allow once")))?.block && (await prompt.call(cmd, pick("once")))?.block, "foreign and unoffered answers block");
+  const ambiguous = [{ action: "once", label: "same" }, { action: "block", label: "same" }];
+  verify(!selectedAction(ambiguous, "same") && selectedAction([...ambiguous, { action: "session", label: "other" }], "other") === "session", "duplicate labels cannot grant approval and order is irrelevant");
+  const broken = { ui: { notify: () => {}, select: () => { throw new Error("failed selector"); } } };
+  verify((await prompt.call(cmd, broken))?.block && (await prompt.call(cmd, { ...pick("仅允许这一次"), signal: AbortSignal.abort() }))?.block, "a failed or aborted prompt blocks");
+  verify(!(await prompt.call(cmd, pick("本会话允许此操作"))) && !(await prompt.call(cmd, pick("拒绝"))) && (await prompt.call("mytool sync b", pick("拒绝")))?.block, "exact session approval is narrow");
+  verify(!(await prompt.call("mytool sync b", pick("本会话允许匹配“mytool sync *”的命令"))) && !(await prompt.call("mytool sync c", pick("拒绝"))), "pattern approval applies to new arguments");
+  verify((await prompt.call("git push", pick("始终允许匹配“git push *”的命令")))?.block && titles.at(-1).includes("git push 的结果对其他人可见"), "an ask never offers permanent approval");
+  lastOffer(["仅允许这一次", "本会话允许此操作", "拒绝", "本会话允许匹配“git push *”的命令"], "a rule ask stays session-only");
+  await prompt.call("sudo true", pick("拒绝"));
+  lastOffer(["仅允许这一次", "本会话允许此操作", "拒绝"], "a root ask has no wider choice");
+  const mine = llmHandler({}, [], { ...zh, decider: [], rules: { ...DEFAULTS.rules, ask: ["demo Allow once *"] } });
+  await mine.call("demo Allow once now", pick("拒绝"));
+  verify(titles.at(-1).includes("匹配了你的 ask 规则“demo Allow once *”"), "patterns are literal");
+  const file = "~/Block/Allow once.txt";
+  verify(!(await prompt.tool("write", { path: file }, pick("始终允许修改 ~/Block 中的文件"))) && titles.at(-1).includes(file), "a folder approval preserves the path");
+  verify(!(await prompt.call("other save 1", pick("始终允许匹配“other save *”的命令"))), "permanent pattern approval");
+  const { config } = loadConfig(CONFIG_FILE);
+  verify(config.allowedPaths.includes("~/Block") && config.rules.allow.includes("other save *") && !config.rules.allow.includes("mytool sync *"), "only permanent approvals are saved, without labels");
+
+  const scored = llmHandler({}, [], { ...zh, decider: ["command"], command: { ...viaProcess.command, timeoutMs: 500 } });
+  await scored.call("demo run risky", pick("拒绝"));
+  verify(titles.at(-1).includes("模型风险评分 0.90（达到 0.2 时需人工确认）"), "local score and threshold");
+  await scored.call("demo run HANG", pick("拒绝"));
+  verify(titles.at(-1).includes("分类器未给出评分，需人工确认：500 毫秒内未收到答复"), "local timeout");
+  stopClassifierProcess();
+
+  const raw = "no answer in 12 ms: Allow once";
+  const chat = llmHandler({ onNoAnswer: "ask", onBlock: "ask", twoStage: false, maxConsecutiveDenials: 1 },
+    [new Error(raw), asst("unknown"), asst(`<block>yes</block><reason>${raw}</reason>`), asst("<block>yes</block>")], zh);
+  await chat.call(cmd, pick("拒绝"));
+  verify(titles.at(-1).includes(`审核模型未给出结论，需人工确认（推理阶段：${raw}）`), "provider diagnostics are not translated");
+  await chat.call(cmd, pick("拒绝"));
+  verify(titles.at(-1).includes("无法从模型回复中解析出判定结果"), "unparsed verdict");
+  await chat.call(cmd, pick("拒绝"));
+  verify(titles.at(-1).includes(`${raw}（已连续拒绝 1 次，本会话共拒绝 1 次）`), "the model's reason stays literal and counts are translated");
+  await chat.call(cmd, pick("拒绝"));
+  verify(titles.at(-1).includes("未提供原因"), "missing reason");
+}
 
 fs.rmSync(process.env.PI_CODING_AGENT_DIR, { recursive: true });
 

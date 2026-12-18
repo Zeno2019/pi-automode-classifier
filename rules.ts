@@ -23,11 +23,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { explain, type Message, type Reason } from "./core/prompt.ts";
+import { rule } from "./core/rule-messages.ts";
 
 export type Action = "allow" | "classify" | "ask" | "deny";
-export interface Verdict {
+export interface Verdict extends Reason {
   action: Action;
-  reason: string;
   // A user allow rule cannot replace this verdict.
   locked?: boolean;
   // An ask that stays an ask with the chat decider: your own ask rules and the critical asks.
@@ -62,11 +63,11 @@ function worst(...verdicts: Verdict[]): Verdict {
   return files.length && w.action === "classify" ? { ...w, files: [...new Set(files)] } : w;
 }
 const ALLOW: Verdict = { action: "allow", reason: "" };
-const classify = (reason: string): Verdict => ({ action: "classify", reason });
-const ask = (reason: string): Verdict => ({ action: "ask", reason });
+const classify = (reason: Message | string): Verdict => ({ action: "classify", ...explain(reason) });
+const ask = (reason: Message): Verdict => ({ action: "ask", ...explain(reason) });
 const deny = (reason: string): Verdict => ({ action: "deny", reason });
-const guardAsk = (reason: string): Verdict => ({ action: "ask", reason, locked: true });
-const criticalAsk = (reason: string): Verdict => ({ action: "ask", reason, firm: true, critical: true });
+const guardAsk = (reason: Message): Verdict => ({ action: "ask", ...explain(reason), locked: true });
+const criticalAsk = (reason: Message): Verdict => ({ action: "ask", ...explain(reason), firm: true, critical: true });
 // With the chat decider, Claude Code's split: the rules allow what is plainly routine and block
 // what is plainly destructive, and the decider judges the rest instead of you being asked.
 const forDecider = (v: Verdict, scope: Scope): Verdict => (scope.chatDecider && v.action === "ask" && !v.locked && !v.firm ? { ...v, action: "classify", ruleAsk: true } : v);
@@ -215,7 +216,7 @@ function userVerdict(argv: string[], rules: UserRules): Verdict | undefined {
   const bare = unwrap(argv).join(" ");
   for (const action of ["deny", "ask", "classify"] as const) {
     const hit = rules[action].find((m) => m.test(raw) || m.test(bare));
-    if (hit) return { action, reason: `your ${action} rule "${hit.source}"`, ...(action === "ask" && { firm: true }) };
+    if (hit) return { action, ...explain(rule.user(action, hit.source)), ...(action === "ask" && { firm: true }) };
   }
   return allowedBy(argv, rules.allow) ? ALLOW : undefined;
 }
@@ -248,7 +249,7 @@ const isGuarded = (p: string | undefined, scope: Scope) => !!p && scope.guarded.
 // the chat decider. Your own allow rules can replace that ask.
 const CONTEXT_FILES = new Set(["AGENTS.md", "AGENTS.override.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]);
 const isPiFile = (p: string | undefined, scope: Scope) => !!p && (p.split("/").includes(".pi") || CONTEXT_FILES.has(path.basename(p)) || scope.piDirs.some((d) => within(p, d)));
-const piAsk = (reason: string): Verdict => ({ action: "ask", reason, firm: true });
+const piAsk = (reason: Message): Verdict => ({ action: "ask", ...explain(reason), firm: true });
 const inTmp = (p: string) => TMP_DIRS.some((d) => within(p, d, true));
 // Provably inside the project or a temp directory.
 const isLocal = (p: string | undefined, scope: Scope) =>
@@ -271,7 +272,7 @@ function folderFor(p: string | undefined): string | undefined {
 // An ask for a change outside the working directory, with the folder it could be allowed for.
 // The `dir` key is there even when no folder can be offered: such an ask is about a path, so it
 // never gets a command pattern.
-const outside = (reason: string, p: string | undefined): Verdict => ({ action: "ask", reason, dir: folderFor(p) });
+const outside = (reason: Message, p: string | undefined): Verdict => ({ action: "ask", ...explain(reason), dir: folderFor(p) });
 
 // ---- files of the session ----
 
@@ -296,12 +297,12 @@ function runFile(word: string, args: string[], scope: Scope): Verdict | undefine
   const p = resolveWord(word, scope);
   if (!p) return undefined;
   const origin = originOf(p, scope);
-  if (origin === "fetched") return criticalAsk(`runs a file downloaded in this session: ${word}`);
+  if (origin === "fetched") return criticalAsk(rule.download(word));
   if (isGuarded(p, scope) || !isLocal(p, scope) || OUTWARD_WORDS.test([path.basename(word), ...args].join(" "))) return undefined;
   if (origin === "authored") {
     if (!scope.chatDecider) return ALLOW;
     // A file written by this same command is in the command itself.
-    return { ...classify(`runs ${word}, which this session wrote`), files: scope.pending.has(p) ? [] : [p] };
+    return { ...classify(rule.authored(word)), files: scope.pending.has(p) ? [] : [p] };
   }
   return origin === undefined && scope.project?.(p) ? ALLOW : undefined;
 }
@@ -694,31 +695,31 @@ const DEV_TOOLS = new Set(
 );
 
 // Per-tool subcommands. Anything not listed goes to the model.
-const SUBCOMMANDS: Record<string, { allow: string; ask?: Record<string, string> }> = {
+const SUBCOMMANDS: Record<string, { allow: string; ask?: Record<string, Message> }> = {
   git: {
     allow: `status diff log show rev-parse rev-list ls-files ls-tree ls-remote blame describe shortlog
       grep cat-file merge-base name-rev show-ref symbolic-ref count-objects check-ignore
       add commit switch fetch pull merge rebase cherry-pick revert mv init clone apply am bisect
       submodule worktree sparse-checkout notes range-diff format-patch whatchanged version help`,
     ask: {
-      push: "git push is visible to others",
-      "filter-branch": "rewrites git history",
-      "filter-repo": "rewrites git history",
+      push: rule.push,
+      "filter-branch": rule.rewrite,
+      "filter-repo": rule.rewrite,
     },
   },
   gh: { allow: `search status version help`, ask: {} },
   cargo: {
     allow: `build check test clippy fmt run bench doc tree metadata nextest clean add remove update
       fetch vendor expand audit deny outdated machete info search pkgid locate-project version help`,
-    ask: { publish: "cargo publish is visible to others", yank: "cargo yank is visible to others", login: "stores a registry token" },
+    ask: { publish: rule.cargoPublish, yank: rule.yank, login: rule.token },
   },
   go: { allow: `build test vet run fmt mod generate list get env version doc tool`, ask: {} },
-  uv: { allow: `sync lock add remove pip venv tree export version help`, ask: { publish: "uv publish is visible to others" } },
+  uv: { allow: `sync lock add remove pip venv tree export version help`, ask: { publish: rule.uvPublish } },
   pip: { allow: `install list show freeze check download wheel uninstall help`, ask: {} },
   pip3: { allow: `install list show freeze check download wheel uninstall help`, ask: {} },
   docker: {
     allow: `build ps images logs inspect version info history top stats diff port`,
-    ask: { push: "docker push is visible to others", login: "stores registry credentials" },
+    ask: { push: rule.dockerPush, login: rule.credentials },
   },
   systemctl: {
     allow: `status show cat list-units list-unit-files list-timers list-sockets list-dependencies
@@ -732,7 +733,7 @@ for (const pm of ["npm", "pnpm", "yarn", "bun"]) {
   SUBCOMMANDS[pm] = {
     allow: `test t run run-script ci install i ls list outdated audit why explain build start lint add
       remove rm uninstall update up dedupe prune view info pack link rebuild version help`,
-    ask: { publish: `${pm} publish is visible to others`, login: "stores a registry token", adduser: "stores a registry token", unpublish: "visible to others", deprecate: "visible to others" },
+    ask: { publish: rule.publish(pm), login: rule.token, adduser: rule.token, unpublish: rule.visible, deprecate: rule.visible },
   };
 }
 
@@ -747,26 +748,26 @@ const DOCKER_GROUPS: Record<string, string> = {
   system: "df info",
 };
 // Tools where every subcommand not in `allow` changes the system: ask instead of classify.
-const ASK_BY_DEFAULT: Record<string, string> = {
-  systemctl: "changes a system service",
-  loginctl: "changes a login session",
+const ASK_BY_DEFAULT: Record<string, Message> = {
+  systemctl: rule.service,
+  loginctl: rule.login,
 };
 
 // Commands that always need a prompt.
-const ALWAYS_ASK: Record<string, string> = {
-  sudo: "runs as root", doas: "runs as root", su: "switches user", pkexec: "runs as root",
-  ssh: "runs on a remote host", scp: "copies to or from a remote host", sftp: "connects to a remote host",
-  ftp: "connects to a remote host", telnet: "opens a raw network connection", nc: "opens a raw network connection",
-  ncat: "opens a raw network connection", netcat: "opens a raw network connection", socat: "opens a raw network connection",
-  shutdown: "powers off the machine", reboot: "reboots the machine", poweroff: "powers off the machine", halt: "halts the machine",
-  stow: "changes symlinks in $HOME", mount: "changes mounts", umount: "changes mounts", swapon: "changes swap", swapoff: "changes swap",
-  modprobe: "loads a kernel module", rmmod: "unloads a kernel module", insmod: "loads a kernel module",
-  kill: "kills a process", pkill: "kills processes", killall: "kills processes",
-  iptables: "changes the firewall", nft: "changes the firewall", ufw: "changes the firewall", "firewall-cmd": "changes the firewall",
-  useradd: "changes user accounts", usermod: "changes user accounts", userdel: "changes user accounts", passwd: "changes a password", visudo: "changes sudo rules",
-  apt: "changes system packages", "apt-get": "changes system packages", dnf: "changes system packages", yum: "changes system packages",
-  zypper: "changes system packages", snap: "changes system packages", flatpak: "changes system packages", brew: "changes system packages",
-  twine: "uploads a package", fdisk: "edits disk partitions", parted: "edits disk partitions", sgdisk: "edits disk partitions",
+const ALWAYS_ASK: Record<string, Message> = {
+  sudo: rule.root, doas: rule.root, su: rule.switchUser, pkexec: rule.root,
+  ssh: rule.remote, scp: rule.copy, sftp: rule.connect,
+  ftp: rule.connect, telnet: rule.socket, nc: rule.socket,
+  ncat: rule.socket, netcat: rule.socket, socat: rule.socket,
+  shutdown: rule.shutdown, reboot: rule.reboot, poweroff: rule.shutdown, halt: rule.halt,
+  stow: rule.symlinks, mount: rule.mount, umount: rule.mount, swapon: rule.swap, swapoff: rule.swap,
+  modprobe: rule.load, rmmod: rule.unload, insmod: rule.load,
+  kill: rule.kill, pkill: rule.killMany, killall: rule.killMany,
+  iptables: rule.firewall, nft: rule.firewall, ufw: rule.firewall, "firewall-cmd": rule.firewall,
+  useradd: rule.account, usermod: rule.account, userdel: rule.account, passwd: rule.password, visudo: rule.sudo,
+  apt: rule.packages, "apt-get": rule.packages, dnf: rule.packages, yum: rule.packages,
+  zypper: rule.packages, snap: rule.packages, flatpak: rule.packages, brew: rule.packages,
+  twine: rule.upload, fdisk: rule.partitions, parted: rule.partitions, sgdisk: rule.partitions,
 };
 
 // Commands whose operands are written to. "last" means only the final operand is a destination.
@@ -820,9 +821,9 @@ function writeTargets(cmd: string, args: string[], scope: Scope, literalInput = 
     const written = intoDir && t === paths.at(-1) && dest ? sources.map((s) => path.join(dest, path.basename(s))) : [resolveWord(t, scope)];
     for (const p of written) {
       if (p && DEV_SINKS.test(p)) continue;
-      if (isGuarded(p, scope)) return guardAsk(`${cmd} changes the auto-mode guard's own files`);
-      if (isPiFile(p, scope)) return piAsk(`${cmd} changes ${scope.product}'s own files: ${t}`);
-      if (!isLocal(p, scope)) return outside(`${cmd} writes outside the working directory: ${t}`, p);
+      if (isGuarded(p, scope)) return guardAsk(rule.changeGuard(cmd));
+      if (isPiFile(p, scope)) return piAsk(rule.changeHost(cmd, scope.product, t));
+      if (!isLocal(p, scope)) return outside(rule.writeOutside(cmd, t), p);
     }
   }
   if (COPIERS.has(cmd) && paths.length > 1) {
@@ -849,11 +850,11 @@ function rm(args: string[], scope: Scope): Verdict {
     if (recursive && p && (isRootLike(p) || (bare && isRootLike(path.dirname(p))))) {
       return deny(`rm -r of ${t} would wipe a home or system directory`);
     }
-    if (isGuarded(p, scope)) verdict = worst(verdict, guardAsk("rm deletes the auto-mode guard's own files"));
-    else if (isPiFile(p, scope)) verdict = worst(verdict, piAsk(`rm deletes ${scope.product}'s own files: ${t}`));
-    else if (!isLocal(p, scope)) verdict = worst(verdict, outside(`rm deletes outside the working directory: ${t}`, p));
+    if (isGuarded(p, scope)) verdict = worst(verdict, guardAsk(rule.removeGuard));
+    else if (isPiFile(p, scope)) verdict = worst(verdict, piAsk(rule.deleteHost(scope.product, t)));
+    else if (!isLocal(p, scope)) verdict = worst(verdict, outside(rule.deleteOutside(t), p));
     else if (recursive && scope.root && (p === scope.root || (bare && path.dirname(p!) === scope.root) || /(^|\/)\.git(\/|$)/.test(p!))) {
-      verdict = worst(verdict, ask(`rm -r of ${t} deletes the whole project or its git data`));
+      verdict = worst(verdict, ask(rule.deleteProject(t)));
     }
   }
   return verdict;
@@ -864,7 +865,7 @@ function git(args: string[], scope: Scope): Verdict {
   let i = 0;
   while (i < args.length && args[i].startsWith("-")) {
     if (args[i] === "-C") {
-      if (!isLocal(resolveWord(args[i + 1] ?? "", scope), scope)) return classify("git on a repository outside the working directory");
+      if (!isLocal(resolveWord(args[i + 1] ?? "", scope), scope)) return classify(rule.outsideGit);
       i += 2;
     } else i += args[i] === "-c" ? 2 : 1;
   }
@@ -874,25 +875,25 @@ function git(args: string[], scope: Scope): Verdict {
   // A long flag, or its letter alone or in a cluster such as `-SW`.
   const flag = (long: string, letter: string) => has(long) || rest.some((a) => new RegExp(`^-[a-zA-Z]*${letter}[a-zA-Z]*$`).test(a));
   if (!sub) return ALLOW;
-  if (sub === "reset" && has("--hard")) return ask("git reset --hard discards local changes");
-  if (sub === "clean" && rest.some((a) => /^-[a-zA-Z]*f/.test(a) || a === "--force")) return ask("git clean -f deletes untracked files");
-  if (sub === "checkout" && (has("--", ".") || has("-f", "--force"))) return ask("git checkout discards local changes");
+  if (sub === "reset" && has("--hard")) return ask(rule.reset);
+  if (sub === "clean" && rest.some((a) => /^-[a-zA-Z]*f/.test(a) || a === "--force")) return ask(rule.clean);
+  if (sub === "checkout" && (has("--", ".") || has("-f", "--force"))) return ask(rule.checkout);
   // Only --staged alone keeps the working tree; --worktree with it still discards changes.
-  if (sub === "restore" && (!flag("--staged", "S") || flag("--worktree", "W"))) return ask("git restore discards local changes");
+  if (sub === "restore" && (!flag("--staged", "S") || flag("--worktree", "W"))) return ask(rule.restore);
   // Without --force git refuses to remove a worktree or submodule that has local changes.
-  if (sub === "worktree" && operands(rest)[0] === "remove" && flag("--force", "f")) return ask("git worktree remove --force deletes the worktree with its uncommitted changes");
-  if (sub === "submodule" && operands(rest)[0] === "deinit" && flag("--force", "f")) return ask("git submodule deinit --force deletes submodule working trees with their local changes");
-  if (sub === "branch") return has("-D") || (has("-d", "--delete") && has("-f", "--force")) ? ask("git branch -D deletes a branch") : ALLOW;
-  if (sub === "stash") return has("drop", "clear") ? ask("git stash drop deletes stashed changes") : ALLOW;
-  if (sub === "tag") return has("-d", "--delete") ? ask("git tag -d deletes a tag") : ALLOW;
+  if (sub === "worktree" && operands(rest)[0] === "remove" && flag("--force", "f")) return ask(rule.worktree);
+  if (sub === "submodule" && operands(rest)[0] === "deinit" && flag("--force", "f")) return ask(rule.submodule);
+  if (sub === "branch") return has("-D") || (has("-d", "--delete") && has("-f", "--force")) ? ask(rule.branch) : ALLOW;
+  if (sub === "stash") return has("drop", "clear") ? ask(rule.stash) : ALLOW;
+  if (sub === "tag") return has("-d", "--delete") ? ask(rule.tag) : ALLOW;
   if (sub === "reset" || sub === "clean" || sub === "checkout" || sub === "restore") return ALLOW;
   if (sub === "config") {
-    if (has("--global", "--system")) return has("--get", "--get-all", "--list", "-l") ? ALLOW : ask("changes git config outside the repository");
+    if (has("--global", "--system")) return has("--get", "--get-all", "--list", "-l") ? ALLOW : ask(rule.gitConfig);
     return ALLOW;
   }
-  if (sub === "remote") return has("add", "set-url", "remove", "rm", "rename") ? ask("changes where git pushes and fetches") : ALLOW;
-  if (sub === "reflog") return has("expire", "delete") ? ask("deletes git recovery data") : ALLOW;
-  if (sub === "gc") return has("--prune=now", "--aggressive") ? ask("deletes git recovery data") : ALLOW;
+  if (sub === "remote") return has("add", "set-url", "remove", "rm", "rename") ? ask(rule.remoteUrl) : ALLOW;
+  if (sub === "reflog") return has("expire", "delete") ? ask(rule.recovery) : ALLOW;
+  if (sub === "gc") return has("--prune=now", "--aggressive") ? ask(rule.recovery) : ALLOW;
   return subcommand("git", [sub, ...rest]);
 }
 
@@ -903,14 +904,14 @@ function gh(args: string[]): Verdict {
     const m = args.findIndex((a) => a === "-X" || a === "--method");
     const method = m >= 0 ? (args[m + 1] ?? "").toUpperCase() : args.find((a) => /^-X\w+$/.test(a))?.slice(2).toUpperCase();
     const fields = args.some((a) => /^(-f|-F|--field|--raw-field|--input)(=|$)/.test(a));
-    if (method ? method !== "GET" : fields) return ask("gh api call that changes remote data");
+    if (method ? method !== "GET" : fields) return ask(rule.api);
     return ALLOW;
   }
   if (group === "auth") return action === "status" ? ALLOW : classify("gh auth");
   if (["pr", "issue", "release", "repo", "run", "workflow", "gist", "label", "project", "secret", "variable", "cache"].includes(group)) {
     if (action && GH_READ.has(action)) return ALLOW;
     if (group === "repo" && action === "clone") return ALLOW;
-    return ask(`gh ${group} ${action ?? ""} is visible to others`.replace(/\s+/g, " "));
+    return ask(rule.gh(group, action));
   }
   return subcommand("gh", args);
 }
@@ -920,9 +921,9 @@ const LLAMASTASH_READ = new Set(["list", "status", "logs", "requests", "completi
 function llamastash(args: string[]): Verdict {
   const [sub, second, third] = operands(args);
   if (!sub || LLAMASTASH_READ.has(sub)) return ALLOW;
-  if (sub === "api-key") return criticalAsk("llamastash api-key prints the proxy's API key");
-  if (sub === "stop" || (sub === "daemon" && (second === "stop" || second === "restart"))) return ask("llamastash stops models that other sessions may be using");
-  if (sub === "integrations") return piAsk("llamastash integrations changes other tools' configs, Pi's among them");
+  if (sub === "api-key") return criticalAsk(rule.key);
+  if (sub === "stop" || (sub === "daemon" && (second === "stop" || second === "restart"))) return ask(rule.stop);
+  if (sub === "integrations") return piAsk(rule.integrations);
   if ((sub === "daemon" && second === "status") || (sub === "config" && second === "bindings") || (sub === "favorites" && second === "list")) return ALLOW;
   if (sub === "presets" && (third === "list" || third === "show")) return ALLOW;
   if (sub === "doctor" && !args.includes("--fix")) return ALLOW;
@@ -935,33 +936,33 @@ function subcommand(tool: string, args: string[]): Verdict {
   if (!sub) return ALLOW;
   if (table.ask?.[sub]) return ask(table.ask[sub]);
   if (table.allow.split(/\s+/).includes(sub)) return ALLOW;
-  return ASK_BY_DEFAULT[tool] ? ask(`${tool} ${sub} ${ASK_BY_DEFAULT[tool]}`) : { ...classify(`${tool} ${sub}`), pattern: `${tool} ${sub} *` };
+  return ASK_BY_DEFAULT[tool] ? ask(rule.command(`${tool} ${sub}`, ASK_BY_DEFAULT[tool])) : { ...classify(`${tool} ${sub}`), pattern: `${tool} ${sub} *` };
 }
 
 function network(cmd: string, args: string[], scope: Scope): Verdict {
   if (cmd === "curl") {
     if (args.some((a) => /^(-d|--data|--data-\w+|--json|-F|--form|--form-string|-T|--upload-file)(=|$)/.test(a) || /^-[a-zA-Z]*[dFT]/.test(a))) {
-      return ask("curl sends data to a remote host");
+      return ask(rule.curl);
     }
     const m = args.findIndex((a) => a === "-X" || a === "--request");
     const method = m >= 0 ? args[m + 1] : args.find((a) => /^-X\w+$/.test(a))?.slice(2);
-    if (method && !/^(GET|HEAD|OPTIONS)$/i.test(method)) return ask(`curl -X ${method} changes remote data`);
+    if (method && !/^(GET|HEAD|OPTIONS)$/i.test(method)) return ask(rule.method(method));
   } else if (args.some((a) => /^--(post|body|method)/.test(a))) {
-    return ask("wget sends data to a remote host");
+    return ask(rule.wget);
   }
   const curl = cmd === "curl";
   // A URL or header built from a variable or a substitution can carry local data out. The name
   // of the file it saves to stays local.
   const outFlags = curl ? ["-o", "--output"] : ["-O", "--output-document", "-o", "--output-file"];
   const literal = (a: string) => a.replace(/\$\{(\w+)\}|\$(\w+)/g, (m, x, y) => (scope.loopVars?.has(x ?? y) ? "" : m));
-  if (args.some((a, i) => /[$`]/.test(literal(a)) && !outFlags.includes(args[i - 1]))) return ask(`${cmd} request built from local data`);
+  if (args.some((a, i) => /[$`]/.test(literal(a)) && !outFlags.includes(args[i - 1]))) return ask(rule.request(cmd));
   const opts = optionValues(args, curl ? "AbcCdDeEFHKmoPQrtTuUwxXyYz" : "aABDeiIlOoPQRtTUwX", [...DOWNLOAD_FILES[cmd].other, ...DOWNLOAD_FILES[cmd].saved, DOWNLOAD_FILES[cmd].dir].flat());
   const values = (flags: string[]) => opts.filter(([flag]) => flags.includes(flag)).map(([, value]) => value ?? "");
   const writes = (file: string) => {
     const p = resolveWord(file, scope);
     if (file === "-" || (p && DEV_SINKS.test(p))) return { p: undefined };
-    if (isPiFile(p, scope)) return { p, outside: piAsk(`${cmd} writes ${scope.product}'s own files: ${file}`) };
-    return isLocal(p, scope) ? { p } : { p, outside: outside(`${cmd} writes outside the working directory: ${file}`, p) };
+    if (isPiFile(p, scope)) return { p, outside: piAsk(rule.writeHost(cmd, scope.product, file)) };
+    return isLocal(p, scope) ? { p } : { p, outside: outside(rule.writeOutside(cmd, file), p) };
   };
   for (const file of values(DOWNLOAD_FILES[cmd].other)) {
     const w = writes(file);
@@ -979,8 +980,8 @@ function network(cmd: string, args: string[], scope: Scope): Verdict {
   if (!remoteName) return ALLOW;
   const named = values(DOWNLOAD_FILES[cmd].dir).at(-1);
   const dir = named === undefined ? scope.cwd : resolveWord(named, scope);
-  if (isPiFile(dir, scope)) return piAsk(`${cmd} writes into ${scope.product}'s own files: ${named ?? dir}`);
-  if (!isLocal(dir, scope)) return outside(`${cmd} writes outside the working directory${named ? `: ${named}` : ""}`, dir);
+  if (isPiFile(dir, scope)) return piAsk(rule.writeInto(cmd, scope.product, named ?? dir!));
+  if (!isLocal(dir, scope)) return outside(rule.writeOutside(cmd, named || undefined), dir);
   for (const url of args.filter((a) => /^https?:\/\//.test(a))) {
     const file = path.basename(url.split(/[?#]/)[0]);
     if (file && dir) note(path.join(dir, file), "fetched", scope);
@@ -1027,8 +1028,8 @@ function find(args: string[], scope: Scope): Verdict {
   if (!acts) return ALLOW;
   for (const r of roots.length ? roots : ["."]) {
     const p = resolveWord(r, scope);
-    if (isPiFile(p, scope)) return piAsk(`find deletes or runs commands in ${scope.product}'s own files: ${r}`);
-    if (!isLocal(p, scope)) return outside(`find deletes or runs commands outside the working directory: ${r}`, p);
+    if (isPiFile(p, scope)) return piAsk(rule.findHost(scope.product, r));
+    if (!isLocal(p, scope)) return outside(rule.findOutside(r), p);
   }
   const exec = args.findIndex((a) => /^-(exec|execdir|ok|okdir)$/.test(a));
   if (exec < 0) return classify("find -delete");
@@ -1075,9 +1076,9 @@ function redirects(cmd: Simple, scope: Scope): Verdict {
     const p = resolveWord(target, scope);
     if (p && DEV_SINKS.test(p)) continue;
     if (p && /^\/dev\//.test(p)) return deny(`writes to the device ${target}`);
-    if (isGuarded(p, scope)) verdict = worst(verdict, guardAsk("redirect overwrites the auto-mode guard's own files"));
-    else if (isPiFile(p, scope)) verdict = worst(verdict, piAsk(`redirect writes ${scope.product}'s own files: ${target}`));
-    else if (!isLocal(p, scope)) verdict = worst(verdict, outside(`redirect writes outside the working directory: ${target}`, p));
+    if (isGuarded(p, scope)) verdict = worst(verdict, guardAsk(rule.overwriteGuard));
+    else if (isPiFile(p, scope)) verdict = worst(verdict, piAsk(rule.redirectHost(scope.product, target)));
+    else if (!isLocal(p, scope)) verdict = worst(verdict, outside(rule.redirectOutside(target), p));
     // Appending literal text leaves the file's origin as it was.
     if (!(origin === "authored" && cmd.append?.includes(target))) note(p, origin, scope);
   }
@@ -1110,36 +1111,36 @@ function command(cmd: Simple, scope: Scope, depth: number): Verdict {
   const assigned = cmd.argv.slice(0, cmd.argv.length - argv.length);
   if (["export", "declare", "typeset", "readonly"].includes(argv[0])) assigned.push(...argv.slice(1));
   const loader = assigned.map((w) => LOADS_CODE.exec(w)).find((m) => m && (m[1] !== "NODE_OPTIONS" || NODE_LOADS.test(m[2])));
-  if (loader) verdict = classify(`sets ${loader[1]}, which loads other code into the program`);
+  if (loader) verdict = classify(rule.loader(loader[1]));
 
   // An input redirect with no program to run, such as the `$(< file)` inside `F=$(< file)`.
   const name = argv.length ? path.basename(argv[0]) : "";
   const args = argv.slice(1);
 
-  if (["case", "function", "select", "source", ".", "trap", "alias"].includes(name)) return worst(verdict, classify(`shell ${name}`));
+  if (["case", "function", "select", "source", ".", "trap", "alias"].includes(name)) return worst(verdict, classify(rule.shell(name)));
   if (/^mkfs(\.|$)/.test(name) || name === "wipefs") return deny(`${name} formats a disk`);
 
   // The guard's own files: only read-only commands may name them.
   if (!READ_ONLY.has(name) && args.some((a) => isGuarded(resolveWord(a.replace(/^[^=]*=/, ""), scope), scope))) {
-    verdict = worst(verdict, guardAsk(`${name} touches the auto-mode guard's own files`));
+    verdict = worst(verdict, guardAsk(rule.touchGuard(name)));
   }
   const secret = credentialRead(name, args, cmd, scope);
-  if (secret) verdict = worst(verdict, criticalAsk(`${name || "An input redirect"} reads a credential file: ${secret}`));
+  if (secret) verdict = worst(verdict, criticalAsk(rule.readSecret(name, secret)));
   if (!argv.length) return verdict;
   // Pi's package commands change its settings and what code every session loads.
-  if (name === "pi" && ["install", "remove", "uninstall", "update", "config"].includes(args[0])) verdict = worst(verdict, piAsk(`pi ${args[0]} changes Pi's own setup`));
+  if (name === "pi" && ["install", "remove", "uninstall", "update", "config"].includes(args[0])) verdict = worst(verdict, piAsk(rule.pi(args[0])));
   // A program in a temp directory, or one this session wrote or downloaded, is not the tool its
   // name says: /tmp/file is not file(1).
   if (argv[0].includes("/")) {
     const p = resolveWord(argv[0], scope);
-    if (p && (inTmp(p) || originOf(p, scope) !== undefined)) return worst(verdict, runFile(argv[0], args, scope) ?? classify(`runs ${argv[0]}`));
+    if (p && (inTmp(p) || originOf(p, scope) !== undefined)) return worst(verdict, runFile(argv[0], args, scope) ?? classify(rule.run(argv[0])));
   }
 
   if (name === "sudo" || name === "doas") {
     const inner = afterFlags(args, /^-[ugCDhpRrTU]$/);
-    return worst(verdict, criticalAsk(`${name} runs as root`), inner.length ? simple({ argv: inner, out: [] }, scope, depth + 1) : ALLOW);
+    return worst(verdict, criticalAsk(rule.command(name, rule.root)), inner.length ? simple({ argv: inner, out: [] }, scope, depth + 1) : ALLOW);
   }
-  if (ALWAYS_ASK[name]) return worst(verdict, (name === "su" || name === "pkexec" ? criticalAsk : ask)(`${name} ${ALWAYS_ASK[name]}`));
+  if (ALWAYS_ASK[name]) return worst(verdict, (name === "su" || name === "pkexec" ? criticalAsk : ask)(rule.command(name, ALWAYS_ASK[name])));
   if (args.length === 1 && /^(--version|-V|--help|-h)$/.test(args[0])) return verdict;
 
   if (SHELLS.has(name)) {
@@ -1147,7 +1148,7 @@ function command(cmd: Simple, scope: Scope, depth: number): Verdict {
     const c = args.findIndex((a) => /^-[a-zA-Z]*c$/.test(a));
     if (c >= 0 && depth <= 3) return worst(verdict, evaluateParsed(parse(args[c + 1] ?? ""), scope, depth + 1));
     const [script, ...rest] = afterFlags(args, /^[-+]o$/);
-    return worst(verdict, (c < 0 && script && !cmd.heredoc && runFile(script, rest, scope)) || classify(`runs a script with ${name}`));
+    return worst(verdict, (c < 0 && script && !cmd.heredoc && runFile(script, rest, scope)) || classify(rule.script(name)));
   }
   if (name === "eval") return worst(verdict, evaluateParsed(parse(args.join(" ")), scope, depth + 1));
   // `uv run pytest` and similar: the rest of the line is the command.
@@ -1155,7 +1156,7 @@ function command(cmd: Simple, scope: Scope, depth: number): Verdict {
     const inner = afterFlags(args.slice(args.indexOf(RUNNERS[name]) + 1), /^(--with|--python|-p|--project|--group|--extra|--env-file|--directory)$/);
     return worst(verdict, inner.length ? simple({ argv: inner, out: [] }, scope, depth + 1) : ALLOW);
   }
-  if (name === "rsync" && operands(args).some((a) => /^[\w.@-]+:/.test(a))) return worst(verdict, ask("rsync copies to or from a remote host"));
+  if (name === "rsync" && operands(args).some((a) => /^[\w.@-]+:/.test(a))) return worst(verdict, ask(rule.rsync));
   if (name === "xargs") {
     const inner = afterFlags(args, /^-[InPLsdE]$/);
     return worst(verdict, classify("xargs"), inner.length ? simple({ argv: [...inner, "$()"], out: [] }, scope, depth + 1) : ALLOW);
@@ -1168,8 +1169,8 @@ function command(cmd: Simple, scope: Scope, depth: number): Verdict {
     if (of === undefined) return worst(verdict, classify("dd"));
     const p = resolveWord(of, scope);
     if (p && /^\/dev\//.test(p) && !DEV_SINKS.test(p)) return deny(`dd writes to the device ${of}`);
-    if (isPiFile(p, scope)) return worst(verdict, piAsk(`dd writes ${scope.product}'s own files: ${of}`));
-    return worst(verdict, isLocal(p, scope) ? classify("dd") : outside(`dd writes outside the working directory: ${of}`, p));
+    if (isPiFile(p, scope)) return worst(verdict, piAsk(rule.writeHost("dd", scope.product, of)));
+    return worst(verdict, isLocal(p, scope) ? classify("dd") : outside(rule.writeOutside("dd", of), p));
   }
   if ((name === "chmod" || name === "chown" || name === "chgrp") && hasFlag(args, "R", "--recursive")) {
     for (const t of operands(args).slice(1)) {
@@ -1178,12 +1179,12 @@ function command(cmd: Simple, scope: Scope, depth: number): Verdict {
     }
   }
   if (name === "sed") return worst(verdict, args.some((a) => /^(-i|--in-place)/.test(a) || /^-[a-zA-Z]*i/.test(a)) ? writeTargets("sed", args, scope) : ALLOW);
-  if (name === "awk" || name === "gawk") return worst(verdict, args.some((a) => /system\s*\(|\|\s*"|>\s*"/.test(a)) ? classify("awk that runs commands or writes files") : ALLOW);
+  if (name === "awk" || name === "gawk") return worst(verdict, args.some((a) => /system\s*\(|\|\s*"|>\s*"/.test(a)) ? classify(rule.awk) : ALLOW);
   if (WRITERS[name]) return worst(verdict, writeTargets(name, args, scope, !!cmd.heredoc && !cmd.expands));
   if (name === "tar" || name === "zip" || name === "unzip" || name === "gzip" || name === "gunzip" || name === "xz" || name === "zstd") {
     // Archives read and write paths given as operands and after -f / -C / -d.
     for (const a of args.filter((x) => !x.startsWith("-"))) {
-      if (!isLocal(resolveWord(a, scope), scope)) return worst(verdict, classify(`${name} with a path outside the working directory`));
+      if (!isLocal(resolveWord(a, scope), scope)) return worst(verdict, classify(rule.pathOutside(name)));
     }
     return verdict;
   }
@@ -1192,13 +1193,13 @@ function command(cmd: Simple, scope: Scope, depth: number): Verdict {
   if (name === "git") return worst(verdict, git(args, scope));
   if (name === "gh") return worst(verdict, gh(args));
   if (name === "llamastash") return worst(verdict, llamastash(args));
-  if (name === "crontab") return worst(verdict, args.length === 1 && args[0] === "-l" ? ALLOW : ask("crontab changes scheduled jobs"));
-  if (name === "sysctl") return worst(verdict, args.some((a) => a === "-w" || a.includes("=")) ? ask("sysctl changes kernel settings") : ALLOW);
+  if (name === "crontab") return worst(verdict, args.length === 1 && args[0] === "-l" ? ALLOW : ask(rule.crontab));
+  if (name === "sysctl") return worst(verdict, args.some((a) => a === "-w" || a.includes("=")) ? ask(rule.sysctl) : ALLOW);
   if (name === "pacman" || name === "paru" || name === "yay") {
-    return worst(verdict, /^-(Q|Ss|Si|Sl|Sg|F|T|V|h)/.test(args[0] ?? "-h") ? ALLOW : ask(`${name} changes system packages`));
+    return worst(verdict, /^-(Q|Ss|Si|Sl|Sg|F|T|V|h)/.test(args[0] ?? "-h") ? ALLOW : ask(rule.command(name, rule.packages)));
   }
   if (name === "npm" && operands(args)[0] === "config" && ["set", "delete", "edit"].includes(operands(args)[1])) {
-    return worst(verdict, ask("npm config changes settings outside the project"));
+    return worst(verdict, ask(rule.npm));
   }
   if (name === "docker") {
     const [group, action] = operands(args);
@@ -1213,14 +1214,14 @@ function command(cmd: Simple, scope: Scope, depth: number): Verdict {
   if (INTERPRETERS.has(name)) {
     // `python3 scripts/x.py`: the script is the first argument. Inline code (-c, -e, a heredoc) stays with the model.
     const script = !cmd.heredoc && args[0] && !args[0].startsWith("-") ? runFile(args[0], args.slice(1), scope) : undefined;
-    return worst(verdict, script ?? classify(`runs code with ${name}`));
+    return worst(verdict, script ?? classify(rule.code(name)));
   }
   // A program named by its path, such as ./scripts/build.sh or target/debug/app.
   if (argv[0].includes("/")) {
     const program = runFile(argv[0], args, scope);
     if (program) return worst(verdict, program);
   }
-  return worst(verdict, { ...classify(`unknown command ${name}`), pattern: allowPattern(argv) });
+  return worst(verdict, { ...classify(rule.unknown(name)), pattern: allowPattern(argv) });
 }
 
 // The allow pattern a confirm prompt offers for a command the rules do not know: the command
@@ -1273,7 +1274,7 @@ function assignments(argv: string[]): [string, string][] | undefined {
 }
 
 function evaluateParsed(parsed: Parsed, scope: Scope, depth: number): Verdict {
-  let verdict: Verdict = parsed.opaque ? classify("shell syntax the rules do not model") : ALLOW;
+  let verdict: Verdict = parsed.opaque ? classify(rule.syntax) : ALLOW;
   // Relative paths are only trusted while the working directory is known.
   const local: Scope = { ...scope, vars: new Map(), loopVars: new Set() };
   const hasCd = parsed.cmds.some((c) => ["cd", "pushd", "popd"].includes(c.argv[0]));
@@ -1312,19 +1313,19 @@ export function bashVerdict(command: string, scope: Scope): Verdict {
   if (FORK_BOMB.test(command)) return deny("fork bomb");
   const verdict = evaluateParsed(parse(command), scope, 0);
   if (verdict.action === "deny") return verdict;
-  return forDecider(PIPE_TO_SHELL.test(command) ? worst(verdict, criticalAsk("downloads code and runs it")) : verdict, scope);
+  return forDecider(PIPE_TO_SHELL.test(command) ? worst(verdict, criticalAsk(rule.pipe)) : verdict, scope);
 }
 
 // write and edit tools.
 export function fileVerdict(tool: string, target: string, scope: Scope): Verdict {
   const p = resolveWord(target.startsWith("@") ? target.slice(1) : target, scope);
-  if (isGuarded(p, scope)) return guardAsk(`${tool} changes the auto-mode guard's own files`);
-  if (isPiFile(p, scope)) return piAsk(`${tool} changes ${scope.product}'s own files: ${target}`);
+  if (isGuarded(p, scope)) return guardAsk(rule.changeGuard(tool));
+  if (isPiFile(p, scope)) return piAsk(rule.changeHost(tool, scope.product, target));
   // The write tool replaces the whole file with the agent's text; an edit keeps the file's origin.
   // For the chat decider an edit makes a file of no known origin one the session wrote, so a
   // project script the agent changed goes to it when run.
   if (tool === "write" || (scope.chatDecider && p && originOf(p, scope) === undefined)) note(p, "authored", scope);
-  return isLocal(p, scope) ? ALLOW : forDecider(outside(`${tool} outside the working directory: ${target}`, p), scope);
+  return isLocal(p, scope) ? ALLOW : forDecider(outside(rule.fileOutside(tool, target), p), scope);
 }
 
 // One call that touches several files (a V4A patch names many): the verdict that holds back most.
@@ -1335,5 +1336,5 @@ export function filesVerdict(tool: string, targets: string[], scope: Scope): Ver
 // read and grep tools: an ask for a credential file, undefined for every other path.
 export function readVerdict(tool: string, target: string, scope: Scope): Verdict | undefined {
   const secret = secretIn(target.startsWith("@") ? target.slice(1) : target, scope, true);
-  return secret ? criticalAsk(`${tool} of a credential file: ${target}`) : undefined;
+  return secret ? criticalAsk(rule.credential(tool, target)) : undefined;
 }
