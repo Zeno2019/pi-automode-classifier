@@ -40,9 +40,13 @@
   ],
   "scripts": {
     "test": "node test.mjs && node test-hermes.mjs && python3 test_hermes.py",
+    "test:stats": "node test-stats.mjs",
     "bench": "node bench/run.mjs --stages classifier",
     "bench:llm": "node bench/run.mjs --stages llm --suites user-requests,bench-llm-cases",
     "bench:flow": "node bench/run.mjs --stages flow"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-tui": "1.10.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*"

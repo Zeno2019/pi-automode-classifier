@@ -44,6 +44,7 @@ import { isStrings, loadConfig as loadCoreConfig } from "./core/config.ts";
 import { classifierProcessRunning, health, startServer, stopClassifierProcess } from "./core/classifier.ts";
 import { decideWithLlm, llmName, transcriptItems, warmTranscript, type ChatRegistry } from "./core/llm.ts";
 import { appendLog } from "./core/util.ts";
+import { observeChat, periods, statsStore, type Period } from "./core/stats.ts";
 import { statusRows } from "./core/status.ts";
 import { createGuard, type GuardSubject, type GuardSession } from "./core/guard.ts";
 
@@ -98,10 +99,15 @@ const subject = (tool: string, input: Record<string, unknown>): GuardSubject | u
 };
 
 // `overrides` is for test.mjs and bench/run.mjs; Pi calls this with one argument.
-export default function (pi: ExtensionAPI, overrides: Partial<ReturnType<typeof loadConfig>["config"]> = {}) {
+export default function (
+  pi: ExtensionAPI,
+  overrides: Partial<ReturnType<typeof loadConfig>["config"]> = {},
+  store?: ReturnType<typeof statsStore>,
+) {
   const loaded = loadConfig();
   const config = { ...loaded.config, ...overrides };
   const configError = loaded.error;
+  const stats = store ?? statsStore(path.join(path.dirname(CONFIG_FILE), "stats"), config);
   // One guard for the process: what the rules remember (allowed paths, written files, counts)
   // is shared, as it was when this logic sat in one handler.
   const guard = createGuard(config, {
@@ -120,9 +126,11 @@ export default function (pi: ExtensionAPI, overrides: Partial<ReturnType<typeof 
   const session = (ctx: ExtensionContext): GuardSession => {
     const branch = (ctx.sessionManager?.getBranch?.() ?? []) as { message?: Record<string, unknown> }[];
     const registry = ctx.modelRegistry as unknown;
+    const replies: Parameters<typeof observeChat>[1] = [];
     return {
       hasUI: ctx.hasUI,
-      chat: registry as ChatRegistry | undefined,
+      chat: observeChat(registry as ChatRegistry | undefined, replies),
+      observeDecision: entry => stats.record(entry, replies),
       registry: registry as GuardSession["registry"],
       sessionModel: ctx.model as unknown as Record<string, unknown> | undefined,
       transcript: (pending, decided) => transcriptItems(branch, config.llm, pending, decided),
@@ -204,6 +212,20 @@ export default function (pi: ExtensionAPI, overrides: Partial<ReturnType<typeof 
       log: config.log ? home(LOG_FILE) : "off",
     });
   };
+
+  pi.registerCommand("automode-stats", {
+    description: "自动审批统计 · today | 7d | month | 30d",
+    getArgumentCompletions: prefix => Object.entries(periods).filter(([value]) => value.startsWith(prefix))
+      .map(([value, label]) => ({ value, label: value + " · " + label })),
+    handler: async (args, ctx) => {
+      const period = args.trim() || "7d";
+      if (!Object.hasOwn(periods, period)) return ctx.ui.notify("/automode-stats today | 7d | month | 30d", "warning");
+      if (!ctx.hasUI) return ctx.ui.notify("审批统计面板需要交互式 Pi", "warning");
+      const { panel } = await import("./core/stats-panel.ts");
+      await ctx.ui.custom<void>((tui, theme, _keys, done) => panel(tui, theme, done, stats.read, period as Period),
+        { overlay: true, overlayOptions: { width: 74, margin: 1 } });
+    },
+  });
 
   pi.registerCommand("automode-classifier", {
     description: "Auto mode guard: status | on | off",

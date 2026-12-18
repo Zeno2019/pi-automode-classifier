@@ -114,6 +114,29 @@ Without a UI (print mode, most subagents) there is nobody to ask, so those calls
 
 A prompt nobody answers is treated as a `Block` after `promptTimeoutMs`, 60 seconds by default, so an unattended session doesn't stop there forever. The prompt counts the seconds down. Press escape, or leave it alone, and the call is blocked either way; the agent is told to stop and ask you. Set `promptTimeoutMs` to `0` to wait as long as you like.
 
+### Local approval statistics (Pi)
+
+Run `/automode-stats` for the last seven calendar days including today (UTC+8).
+Arguments: `today`, `7d`, `month` (month to date), `30d`. Use ←/→ for the period,
+↑/↓ and Enter for model details, PgUp/PgDn to scroll, R to refresh and Esc to close.
+Fullscreen Pi also supports clicking periods and model rows and using the wheel.
+
+One completed guard decision counts once, even if multiple models ran. Automatic
+handling means no manual prompt. The totals exclude tools the guard did not evaluate,
+including independent sandbox decisions. Each scorer records its next step. A chat
+decision is attributed to its last responding model, with response counts and reported
+costs split by actual model. A preflight failure with no response has no model attribution.
+Local command models use the bundle's `--model` metadata when available. A host can
+inject a store with a read-only budget reader. Its monthly balance includes outstanding
+reservations, and its historical bill may predate decision tracking.
+
+The Pi extension appends daily, owner-only JSONL files under
+`$PI_CODING_AGENT_DIR/extensions/pi-automode-classifier/stats/` (default agent directory
+`~/.pi/agent`). This is independent of raw decision logging. Only outcomes, stage/model
+identifiers, elapsed times, error flags and response charges are recorded. Files remain
+local until removed. Deleting these files does not reset a separate budget ledger.
+Run `npm run test:stats` after installing development dependencies for offline checks.
+
 ### The prompt
 
 For Simplified Chinese, set `"promptLanguage": "zh-CN"` in Pi's `~/.pi/agent/extensions/pi-automode-classifier/config.json`. Omit it or use `"en"` for English. This only changes Pi's confirmation dialog. Commands, paths, patterns, model replies and provider diagnostics keep their original text.

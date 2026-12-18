@@ -55,6 +55,7 @@ export interface GuardHost {
 export interface GuardSession {
   // True when a person can answer a confirm prompt.
   hasUI: boolean;
+  observeDecision?(entry: Record<string, unknown>): void;
   // The chat decider's transport; undefined when `decider` has no "llm".
   chat?: ChatRegistry;
   // Where a classifier that names a provider is looked up.
@@ -214,7 +215,9 @@ export function createGuard(config: Config, host: GuardHost, initial?: GuardStat
       const entry: Record<string, unknown> = { tool: request.tool, cwd: request.cwd, subject: clip(subject, 4000), rule: verdict.action, reason: verdict.reason };
       const finish = (outcome: string, by: string) => {
         if (outcome === "allow") commitWrites(scope);
-        host.log({ ...entry, outcome, by });
+        const result = { ...entry, outcome, by };
+        host.log(result);
+        session.observeDecision?.(result);
       };
       const held = (outcome: Outcome) => {
         if (request.toolCallId) decided.set(request.toolCallId, outcome);
@@ -276,7 +279,7 @@ export function createGuard(config: Config, host: GuardHost, initial?: GuardStat
         const decision = await decideWithLlm(config, items, request.signal, session.chat, sessionModel);
         Object.assign(entry, {
           model: llmName(llm, sessionModel ? `${sessionModel.provider}/${sessionModel.id}` : undefined),
-          llm: { stage: "stage" in decision ? decision.stage : undefined, tokens: "tokens" in decision ? decision.tokens : undefined },
+          llm: { ms: decision.ms, stage: "stage" in decision ? decision.stage : undefined, tokens: "tokens" in decision ? decision.tokens : undefined },
         });
 
         if ("error" in decision) {
@@ -289,7 +292,7 @@ export function createGuard(config: Config, host: GuardHost, initial?: GuardStat
           } else {
             counts.blocked++;
             held(decision.unparsed ? "automode-parsing-error" : "automode-unavailable");
-            host.log({ ...entry, outcome: "block", by: "llm-unavailable" });
+            finish("block", "llm-unavailable");
             const retry = decision.lasting
               ? "retrying the same action fails the same way, so tell the user"
               : "retrying the same action is appropriate if the user asked for it";
@@ -307,7 +310,7 @@ export function createGuard(config: Config, host: GuardHost, initial?: GuardStat
           if (!session.hasUI || (llm.onBlock === "block" && !exhausted)) {
             counts.blocked++;
             held("automode-blocked");
-            host.log({ ...entry, outcome: "block", by: "llm" });
+            finish("block", "llm");
             session.notify?.(`Auto mode blocked ${request.tool}: ${decision.category ?? decision.reason}`, "warning");
             return { action: "block", by: "llm", reason: denyMessage(decision.reason) };
           }
